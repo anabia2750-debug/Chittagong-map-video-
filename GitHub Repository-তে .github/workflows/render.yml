@@ -1,0 +1,270 @@
+
+name: Render Chattogram Map Full HD
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chattogram-render
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+
+      # 1. Checkout
+      - name: Checkout Project
+        uses: actions/checkout@v4
+
+      # 2. Setup Node
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # 3. Find ZIP
+      - name: Find Original ZIP
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          ZIP=$(find . -maxdepth 3 -type f \
+            -name "chattogram-map.zip" -print -quit)
+
+          if [ -z "$ZIP" ]; then
+            echo "ERROR: chattogram-map.zip not found"
+            exit 1
+          fi
+
+          echo "ZIP_FILE=$ZIP" >> "$GITHUB_ENV"
+
+          unzip -tq "$ZIP"
+
+          unzip -Z1 "$ZIP" |
+            grep -Fx "chattogram-map/package.json"
+
+          echo "Original ZIP verified."
+
+      # 4. Extract
+      - name: Extract Original Project
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          mkdir -p "$RUNNER_TEMP/project"
+
+          unzip -q "$ZIP_FILE" \
+            -d "$RUNNER_TEMP/project"
+
+          PROJECT="$RUNNER_TEMP/project/chattogram-map"
+
+          test -s "$PROJECT/package.json"
+          test -s "$PROJECT/src/index.ts"
+          test -s "$PROJECT/src/Root.tsx"
+          test -s "$PROJECT/src/Video.tsx"
+          test -s "$PROJECT/src/Map.tsx"
+
+          cp -a "$PROJECT" "$GITHUB_WORKSPACE/chattogram-map"
+
+          echo "Project extracted successfully."
+
+      # 5. Verify assets
+      - name: Verify Original Assets
+        working-directory: chattogram-map
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          FILES=(
+            package.json
+            remotion.config.ts
+            tsconfig.json
+            src/index.ts
+            src/Root.tsx
+            src/Video.tsx
+            src/Map.tsx
+            src/config.ts
+            src/math.ts
+            src/text.tsx
+            src/Captions.tsx
+            src/icons.tsx
+            src/data/words.json
+            scripts/prepare-data.mjs
+            public/audio/voice.wav
+            public/audio/music.wav
+            public/fonts/HindSiliguri-Bold.ttf
+          )
+
+          for FILE in "${FILES[@]}"; do
+            test -s "$FILE" || {
+              echo "Missing: $FILE"
+              exit 1
+            }
+          done
+
+          for FILE in impact chime riser pop tick whoosh ping; do
+            test -s "public/sfx/$FILE.wav" || {
+              echo "Missing sound: $FILE.wav"
+              exit 1
+            }
+          done
+
+          echo "All assets verified."
+
+      # 6. Install dependencies
+      - name: Install Dependencies
+        working-directory: chattogram-map
+        run: |
+          npm install \
+            --no-audit \
+            --no-fund \
+            --prefer-offline
+
+      # 7. Generate district map data
+      - name: Generate Map Data
+        working-directory: chattogram-map
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          mkdir -p public/data
+
+          SUCCESS=false
+
+          for ATTEMPT in 1 2 3; do
+            echo "Map data attempt $ATTEMPT"
+
+            if timeout 90s npm run prepare-data; then
+              if node -e "
+                const fs = require('fs');
+                const x = JSON.parse(
+                  fs.readFileSync('public/data/districts.json')
+                );
+                if (!x || typeof x !== 'object') process.exit(1);
+              "; then
+                SUCCESS=true
+                break
+              fi
+            fi
+
+            sleep 5
+          done
+
+          if [ "$SUCCESS" = false ]; then
+            echo "WARNING: Map data server unavailable."
+            echo "Using built-in approximate district shapes."
+            echo '{}' > public/data/districts.json
+          fi
+
+          node -e "
+            const x = require('./public/data/districts.json');
+            console.log('District shapes:', Object.keys(x).length);
+          "
+
+      # 8. TypeScript check
+      - name: Verify TypeScript
+        working-directory: chattogram-map
+        run: |
+          npx tsc --noEmit
+
+      # 9. Install Remotion browser
+      - name: Install Remotion Browser
+        working-directory: chattogram-map
+        run: |
+          npx remotion browser ensure
+
+      # 10. Verify composition
+      - name: Verify Remotion Composition
+        working-directory: chattogram-map
+        run: |
+          npx remotion compositions src/index.ts
+
+      # 11. Prepare output
+      - name: Prepare Output
+        working-directory: chattogram-map
+        run: |
+          mkdir -p out
+          rm -f out/chattogram.mp4
+
+      # 12. Render Full HD
+      - name: Render Full HD Video
+        working-directory: chattogram-map
+        run: |
+          npx remotion render \
+            src/index.ts \
+            Main \
+            out/chattogram.mp4 \
+            --codec=h264 \
+            --crf=20 \
+            --concurrency=4
+
+      # 13. Verify video
+      - name: Verify Final Video
+        working-directory: chattogram-map
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+
+          VIDEO="out/chattogram.mp4"
+
+          test -s "$VIDEO"
+
+          WIDTH=$(ffprobe -v error \
+            -select_streams v:0 \
+            -show_entries stream=width \
+            -of csv=p=0 "$VIDEO")
+
+          HEIGHT=$(ffprobe -v error \
+            -select_streams v:0 \
+            -show_entries stream=height \
+            -of csv=p=0 "$VIDEO")
+
+          CODEC=$(ffprobe -v error \
+            -select_streams v:0 \
+            -show_entries stream=codec_name \
+            -of csv=p=0 "$VIDEO")
+
+          AUDIO=$(ffprobe -v error \
+            -select_streams a:0 \
+            -show_entries stream=codec_name \
+            -of csv=p=0 "$VIDEO")
+
+          DURATION=$(ffprobe -v error \
+            -show_entries format=duration \
+            -of csv=p=0 "$VIDEO")
+
+          echo "Resolution: ${WIDTH}x${HEIGHT}"
+          echo "Video: $CODEC"
+          echo "Audio: $AUDIO"
+          echo "Duration: $DURATION"
+
+          test "$WIDTH" = "1080"
+          test "$HEIGHT" = "1920"
+          test "$CODEC" = "h264"
+          test -n "$AUDIO"
+
+          awk -v d="$DURATION" \
+            'BEGIN { exit !(d >= 79 && d <= 82) }'
+
+          echo "VIDEO VERIFIED SUCCESSFULLY."
+
+      # 14. Upload final MP4
+      - name: Upload Final MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chattogram-Map-Full-HD
+          path: chattogram-map/out/chattogram.mp4
+          if-no-files-found: error
+          retention-days: 7
+          
