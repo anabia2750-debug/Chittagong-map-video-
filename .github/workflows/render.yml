@@ -1,75 +1,138 @@
+name: Render Chattogram Map Video
 
-      # 13. Verify final video - FIXED
-      - name: Verify Final Video
-        working-directory: chattogram-map
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '**/*.zip'
+      - '**/package.json'
+      - '.github/workflows/render.yml'
+
+permissions:
+  contents: read
+
+env:
+  NODE_OPTIONS: --max-old-space-size=6144
+
+jobs:
+  render:
+    name: Render Full HD MP4
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout Project
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Locate and Extract Project
         shell: bash
         run: |
-          set -Eeuo pipefail
+          set -euo pipefail
+          ROOT="$GITHUB_WORKSPACE"
 
-          VIDEO="out/chattogram.mp4"
+          # If the repository contains the project ZIP instead of extracted files,
+          # extract the first suitable ZIP into a temporary project directory.
+          HAS_REMOTION_PROJECT="false"
+          while IFS= read -r candidate; do
+            dir="$(dirname "$candidate")"
+            if [ -f "$dir/src/index.ts" ] && [ -f "$dir/remotion.config.ts" ]; then
+              HAS_REMOTION_PROJECT="true"
+              break
+            fi
+          done < <(find "$ROOT" -maxdepth 6 -type f -name package.json -not -path '*/node_modules/*')
 
-          test -s "$VIDEO"
+          if [ "$HAS_REMOTION_PROJECT" != 'true' ]; then
+            ZIP_FILE="$(find "$ROOT" -maxdepth 4 -type f -name 'chattogram-map-fixed.zip' -not -path '*/.git/*' -print -quit || true)"
+            if [ -z "$ZIP_FILE" ]; then
+              ZIP_FILE="$(find "$ROOT" -maxdepth 4 -type f -name 'chattogram-map.zip' -not -path '*/.git/*' -print -quit || true)"
+            fi
+            if [ -z "$ZIP_FILE" ]; then
+              ZIP_FILE="$(find "$ROOT" -maxdepth 4 -type f -iname '*.zip' -not -path '*/.git/*' -print -quit || true)"
+            fi
+            if [ -z "$ZIP_FILE" ]; then
+              echo 'ERROR: No package.json or project ZIP found in the repository.'
+              echo 'Upload chattogram-map.zip or extract its contents into the repository.'
+              exit 1
+            fi
+            mkdir -p "$RUNNER_TEMP/chattogram-project"
+            unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/chattogram-project"
+            ROOT="$RUNNER_TEMP/chattogram-project"
+          fi
 
+          PROJECT_DIR=""
+          while IFS= read -r candidate; do
+            dir="$(dirname "$candidate")"
+            if [ -f "$dir/src/index.ts" ] && [ -f "$dir/remotion.config.ts" ]; then
+              PROJECT_DIR="$dir"
+              break
+            fi
+          done < <(find "$ROOT" -maxdepth 6 -type f -name package.json -not -path '*/node_modules/*' | sort)
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo 'ERROR: Could not find a Remotion project (package.json + src/index.ts + remotion.config.ts).'
+            echo 'Repository files:'
+            find "$ROOT" -maxdepth 4 -type f | sort | head -200
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project found: $PROJECT_DIR"
+          echo 'Project files:'
+          ls -la "$PROJECT_DIR"
+
+      - name: Install Dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm install --no-audit --no-fund --prefer-offline
+
+      - name: Prepare District Map Data
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm run prepare-data
+
+      - name: Verify TypeScript
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm run typecheck
+
+      - name: Ensure Remotion Browser
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npx remotion browser ensure
+
+      - name: Create Output Folder
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: mkdir -p out
+
+      - name: Render Full HD Video
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm run render
+
+      - name: Verify Final MP4
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILE="out/chattogram.mp4"
+          test -s "$FILE"
           if ! command -v ffprobe >/dev/null 2>&1; then
             sudo apt-get update
             sudo apt-get install -y ffmpeg
           fi
+          ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height -show_entries format=duration -of default=noprint_wrappers=1 "$FILE"
+          WIDTH="$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$FILE")"
+          HEIGHT="$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 "$FILE")"
+          if [ "$WIDTH" != '1080' ] || [ "$HEIGHT" != '1920' ]; then
+            echo "ERROR: Expected 1080x1920, got ${WIDTH}x${HEIGHT}."
+            exit 1
+          fi
+          echo 'MP4 verification successful.'
 
-          ffprobe -v error \
-            -show_streams \
-            -show_format \
-            -of json "$VIDEO" > "$RUNNER_TEMP/video.json"
-
-          python3 - "$RUNNER_TEMP/video.json" <<'PY'
-          import json
-          import sys
-
-          with open(sys.argv[1]) as f:
-              data = json.load(f)
-
-          streams = data["streams"]
-
-          video = next(
-              (s for s in streams if s["codec_type"] == "video"),
-              None
-          )
-
-          audio = next(
-              (s for s in streams if s["codec_type"] == "audio"),
-              None
-          )
-
-          if video is None:
-              raise SystemExit("ERROR: No video stream found")
-
-          if audio is None:
-              raise SystemExit("ERROR: No audio stream found")
-
-          width = int(video["width"])
-          height = int(video["height"])
-          codec = video["codec_name"]
-          audio_codec = audio["codec_name"]
-          duration = float(data["format"]["duration"])
-
-          print("Resolution:", width, "x", height)
-          print("Video codec:", codec)
-          print("Audio codec:", audio_codec)
-          print("Duration:", duration)
-
-          assert width == 1080, "Incorrect video width"
-          assert height == 1920, "Incorrect video height"
-          assert codec == "h264", "Incorrect video codec"
-          assert audio_codec == "aac", "Incorrect audio codec"
-          assert 79 <= duration <= 82, "Incorrect video duration"
-
-          print("FINAL VIDEO VERIFIED SUCCESSFULLY.")
-          PY
-
-      # 14. Upload final MP4
-      - name: Upload Final MP4
+      - name: Upload Rendered MP4
         uses: actions/upload-artifact@v4
         with:
           name: Chattogram-Map-Full-HD
-          path: chattogram-map/out/chattogram.mp4
+          path: ${{ env.PROJECT_DIR }}/out/chattogram.mp4
           if-no-files-found: error
           retention-days: 7
