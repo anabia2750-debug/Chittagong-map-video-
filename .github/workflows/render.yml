@@ -19,9 +19,8 @@ jobs:
     name: Render Full HD MP4
     runs-on: ubuntu-latest
     timeout-minutes: 90
-
     steps:
-      - name: Checkout Project
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup Node.js
@@ -29,87 +28,74 @@ jobs:
         with:
           node-version: 20
 
-      - name: Locate and Extract Project
+      - name: Find or extract Remotion project
         shell: bash
         run: |
           set -euo pipefail
           ROOT="$GITHUB_WORKSPACE"
-
-          # If the repository contains the project ZIP instead of extracted files,
-          # extract the first suitable ZIP into a temporary project directory.
-          HAS_REMOTION_PROJECT="false"
-          while IFS= read -r candidate; do
-            dir="$(dirname "$candidate")"
-            if [ -f "$dir/src/index.ts" ] && [ -f "$dir/remotion.config.ts" ]; then
-              HAS_REMOTION_PROJECT="true"
-              break
+          find_project() {
+            find "$1" -maxdepth 7 -type f -name package.json -not -path '*/node_modules/*' -print0 | while IFS= read -r -d '' p; do
+              d="$(dirname "$p")"
+              if [ -f "$d/src/index.ts" ] && [ -f "$d/remotion.config.ts" ]; then
+                printf '%s\n' "$d"
+                return 0
+              fi
+            done
+          }
+          PROJECT_DIR="$(find_project "$ROOT" | head -n 1 || true)"
+          if [ -z "$PROJECT_DIR" ]; then
+            ZIP_FILE="$ROOT/chattogram-map-fixed-v2.zip"
+            if [ ! -f "$ZIP_FILE" ]; then
+              ZIP_FILE="$(find "$ROOT" -maxdepth 5 -type f -iname '*.zip' -not -path '*/.git/*' -print | sort | head -n 1 || true)"
             fi
-          done < <(find "$ROOT" -maxdepth 6 -type f -name package.json -not -path '*/node_modules/*')
-
-          if [ "$HAS_REMOTION_PROJECT" != 'true' ]; then
-            ZIP_FILE="$(find "$ROOT" -maxdepth 4 -type f -name 'chattogram-map-fixed.zip' -not -path '*/.git/*' -print -quit || true)"
-            if [ -z "$ZIP_FILE" ]; then
-              ZIP_FILE="$(find "$ROOT" -maxdepth 4 -type f -name 'chattogram-map.zip' -not -path '*/.git/*' -print -quit || true)"
-            fi
-            if [ -z "$ZIP_FILE" ]; then
-              ZIP_FILE="$(find "$ROOT" -maxdepth 4 -type f -iname '*.zip' -not -path '*/.git/*' -print -quit || true)"
-            fi
-            if [ -z "$ZIP_FILE" ]; then
-              echo 'ERROR: No package.json or project ZIP found in the repository.'
-              echo 'Upload chattogram-map.zip or extract its contents into the repository.'
+            if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
+              echo 'ERROR: No Remotion project folder or ZIP was found in the repository.'
+              find "$ROOT" -maxdepth 4 -type f | sort | head -200
               exit 1
             fi
-            mkdir -p "$RUNNER_TEMP/chattogram-project"
-            unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/chattogram-project"
-            ROOT="$RUNNER_TEMP/chattogram-project"
+            mkdir -p "$RUNNER_TEMP/remotion-project"
+            unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/remotion-project"
+            PROJECT_DIR="$(find_project "$RUNNER_TEMP/remotion-project" | head -n 1 || true)"
           fi
-
-          PROJECT_DIR=""
-          while IFS= read -r candidate; do
-            dir="$(dirname "$candidate")"
-            if [ -f "$dir/src/index.ts" ] && [ -f "$dir/remotion.config.ts" ]; then
-              PROJECT_DIR="$dir"
-              break
-            fi
-          done < <(find "$ROOT" -maxdepth 6 -type f -name package.json -not -path '*/node_modules/*' | sort)
-
           if [ -z "$PROJECT_DIR" ]; then
-            echo 'ERROR: Could not find a Remotion project (package.json + src/index.ts + remotion.config.ts).'
-            echo 'Repository files:'
-            find "$ROOT" -maxdepth 4 -type f | sort | head -200
+            echo 'ERROR: ZIP extracted, but package.json + src/index.ts + remotion.config.ts were not found together.'
+            find "$RUNNER_TEMP/remotion-project" -maxdepth 5 -type f | sort | head -200 || true
             exit 1
           fi
-
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project found: $PROJECT_DIR"
-          echo 'Project files:'
-          ls -la "$PROJECT_DIR"
+          echo "Using project directory: $PROJECT_DIR"
+          test -f "$PROJECT_DIR/package.json"
+          test -f "$PROJECT_DIR/src/index.ts"
 
-      - name: Install Dependencies
+      - name: Install dependencies
         working-directory: ${{ env.PROJECT_DIR }}
-        run: npm install --no-audit --no-fund --prefer-offline
+        run: |
+          npm config set fetch-retries 5
+          npm config set fetch-retry-mintimeout 20000
+          npm config set fetch-retry-maxtimeout 120000
+          npm install --no-audit --no-fund
 
-      - name: Prepare District Map Data
+      - name: Generate district boundary data
         working-directory: ${{ env.PROJECT_DIR }}
         run: npm run prepare-data
 
       - name: Verify TypeScript
         working-directory: ${{ env.PROJECT_DIR }}
-        run: npm run typecheck
+        run: npx tsc --noEmit
 
-      - name: Ensure Remotion Browser
+      - name: Ensure Remotion browser
         working-directory: ${{ env.PROJECT_DIR }}
         run: npx remotion browser ensure
 
-      - name: Create Output Folder
+      - name: Prepare output folder
         working-directory: ${{ env.PROJECT_DIR }}
         run: mkdir -p out
 
-      - name: Render Full HD Video
+      - name: Render Full HD MP4
         working-directory: ${{ env.PROJECT_DIR }}
         run: npm run render
 
-      - name: Verify Final MP4
+      - name: Verify rendered MP4
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
@@ -120,7 +106,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y ffmpeg
           fi
-          ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height -show_entries format=duration -of default=noprint_wrappers=1 "$FILE"
+          ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,r_frame_rate -show_entries format=duration -of default=noprint_wrappers=1 "$FILE"
           WIDTH="$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$FILE")"
           HEIGHT="$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 "$FILE")"
           if [ "$WIDTH" != '1080' ] || [ "$HEIGHT" != '1920' ]; then
@@ -129,7 +115,7 @@ jobs:
           fi
           echo 'MP4 verification successful.'
 
-      - name: Upload Rendered MP4
+      - name: Upload rendered video
         uses: actions/upload-artifact@v4
         with:
           name: Chattogram-Map-Full-HD
