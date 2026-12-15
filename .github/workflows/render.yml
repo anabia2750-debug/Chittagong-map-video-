@@ -106,14 +106,33 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y ffmpeg
           fi
-          ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,r_frame_rate -show_entries format=duration -of default=noprint_wrappers=1 "$FILE"
-          WIDTH="$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$FILE")"
-          HEIGHT="$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 "$FILE")"
-          if [ "$WIDTH" != '1080' ] || [ "$HEIGHT" != '1920' ]; then
+          if ! command -v jq >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y jq
+          fi
+          # Read ffprobe JSON instead of CSV. CSV can append commas when
+          # additional stream/side-data fields are present, causing false failures.
+          PROBE_JSON="$(ffprobe -v error -select_streams v:0 \
+            -show_entries stream=codec_name,width,height,r_frame_rate \
+            -show_entries format=duration -of json "$FILE")"
+          echo "$PROBE_JSON" | jq .
+          WIDTH="$(printf '%s' "$PROBE_JSON" | jq -r '.streams[0].width // empty')"
+          HEIGHT="$(printf '%s' "$PROBE_JSON" | jq -r '.streams[0].height // empty')"
+          CODEC="$(printf '%s' "$PROBE_JSON" | jq -r '.streams[0].codec_name // empty')"
+          DURATION="$(printf '%s' "$PROBE_JSON" | jq -r '.format.duration // empty')"
+          if [ -z "$WIDTH" ] || [ -z "$HEIGHT" ] || [ -z "$DURATION" ]; then
+            echo 'ERROR: ffprobe could not read the video stream metadata.'
+            exit 1
+          fi
+          if [ "$WIDTH" -ne 1080 ] || [ "$HEIGHT" -ne 1920 ]; then
             echo "ERROR: Expected 1080x1920, got ${WIDTH}x${HEIGHT}."
             exit 1
           fi
-          echo 'MP4 verification successful.'
+          if [ "$CODEC" != 'h264' ]; then
+            echo "ERROR: Expected H.264 video, got ${CODEC}."
+            exit 1
+          fi
+          echo "MP4 verification successful: ${WIDTH}x${HEIGHT}, codec=${CODEC}, duration=${DURATION}s."
 
       - name: Upload rendered video
         uses: actions/upload-artifact@v4
@@ -122,3 +141,4 @@ jobs:
           path: ${{ env.PROJECT_DIR }}/out/chattogram.mp4
           if-no-files-found: error
           retention-days: 7
+          
